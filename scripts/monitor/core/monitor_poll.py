@@ -22,7 +22,7 @@ TMP = ROOT / "tmp"
 RUNTIME = ROOT / "runtime"
 URL = "https://zhibo.homeway.com.cn/11605/vips.html"
 WEBHOOK = ROOT / ".trae/skills/live-monitor/scripts/send_webhook.py"
-TEACHERS = ("李朋", "廖峥")  # 老师标识（SKILL DOM 速查）
+TEACHERS = ("李朋", "廖峥", "陈政光")  # 兼容保留（历史档案核对用）；过滤已改为不限姓名
 
 EXTRACT_JS = """
 (function() {
@@ -46,11 +46,11 @@ EXTRACT_JS = """
 """
 
 
-EDITOR_PROMPT = """你是直播盯盘推送编辑。读取文件 {msg_file}（JSON 数组，每项含时间与老师发言原文）。
+EDITOR_PROMPT = """你是直播盯盘推送编辑。读取文件 {msg_file}（JSON 数组，每项含时间与直播发言原文，含老师与用户发言）。
 
 任务（严格按 .trae/skills/live-monitor/memory.md 的分类体系）：
 1. 逐条判断分类：🎯交易机会（明确可关注方向/板块/个股/买点）、⚠️风险提示（走弱/回避/仓位警示）、📊行情播报（板块梳理/指数判断/连板结构/竞价异动）、💡交易技巧（方法论/模式/心态，须话题完整）、📰新闻催化、📋案例分析
-2. 无实质内容（寒暄/碎片互动/免责声明）直接跳过；同一话题多条合并为一条
+2. 无实质内容（寒暄/碎片互动/免责声明/用户闲聊提问）直接跳过；同一话题多条合并为一条。只有老师（投顾）发言或用户提问中的实质性交易内容才可推送
 3. 每条达标推送整理为 Markdown（标题格式「## 【分类emoji+名】HH:MM 主题」，正文要点化、去人名、个股尽量带代码），立即用 Bash 执行：
    python3 .trae/skills/live-monitor/scripts/send_webhook.py '<整理后的markdown>'
 4. 全部处理完只输出一行 JSON：{{"pushed": N, "skipped": M}}
@@ -73,6 +73,7 @@ def llm_edit_and_push(new_teacher_msgs: list) -> bool:
                 env[k.strip()] = v.strip()
     r = subprocess.run(
         ["traecli", "exec", EDITOR_PROMPT.format(msg_file=msg_file),
+         "-m", "GLM-5.3",
          "--permission-mode", "bypass_permissions",
          "--session-id", f"push-{int(time.time())}",
          "--skip-git-repo-check"],
@@ -250,6 +251,22 @@ def main() -> int:
                     now_ts = time.time()
                     if login_fail_streak >= 5 and now_ts - last_login_alert > 1800:
                         # 触发自动登录（飞书要码→收码→登录→回执，30 分钟去重防重复触发）
+                        # 教训 2026-11-24（事故复盘 11-20~11-23）：
+                        # 告警不能依赖 auto_login 自身——它曾因路径缺陷启动即崩，
+                        # 告警随之一条未发，登录失效三天零通知。故先独立发飞书
+                        # 告警，再启动自愈；启动失败同样告警，绝不静默。
+                        def _alert(text):
+                            try:
+                                sys.path.insert(0, str(ROOT / "scripts/monitor/login"))
+                                from lark_notify import send as _lark_send
+                                _lark_send(text)
+                            except Exception as inner:
+                                out.write(json.dumps({"ts": datetime.now().strftime(
+                                    "%H:%M:%S"), "alert_fail": str(inner)},
+                                    ensure_ascii=False) + "\n")
+                                out.flush()
+                        _alert("⚠️ 直播登录态失效，已启动自动登录；"
+                               "若 10 分钟内未收到成功回执，请人工处理。")
                         try:
                             import subprocess
                             subprocess.Popen(
@@ -259,14 +276,19 @@ def main() -> int:
                                 stderr=subprocess.STDOUT,
                                 start_new_session=True)
                             last_login_alert = now_ts
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            out.write(json.dumps({"ts": datetime.now().strftime(
+                                "%H:%M:%S"), "auto_login_start_fail": str(e)},
+                                ensure_ascii=False) + "\n")
+                            out.flush()
+                            _alert(f"❌ 自动登录启动失败：{e}，需要人工介入。")
+                            last_login_alert = now_ts
                 else:
                     login_fail_streak = 0
-                # 老师新消息 → 配图识别并入文本 → LLM 分类编辑推送
+                # 新消息（不限老师姓名，任何投顾发言均进入分析）→ 配图识别并入文本 → LLM 分类编辑推送
+                # 过滤交由编辑任务按内容判定：观众寒暄/碎片互动跳过（用户裁定 2026-12-08）
                 teacher_new = [{"time": rec["ts"], "text": m["text"]}
-                               for m in new_msgs
-                               if any(m["text"].startswith(t) for t in TEACHERS)]
+                               for m in new_msgs]
                 if teacher_new:
                     # 配图下载 + 多模态识别（每批最多 3 张，超出不识别仅注明）
                     img_map = download_images(new_msgs)
