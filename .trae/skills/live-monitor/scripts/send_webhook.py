@@ -90,6 +90,9 @@ def _lark_bot_send(payload: dict) -> dict:
 
 def read_content() -> str:
     args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__ or "用法：send_webhook.py \"推送内容\" 或 -f 文件\n")
+        sys.exit(0)
     if args and args[0] == "-f":
         if len(args) < 2:
             sys.stderr.write("ERROR: -f 需要指定文件路径\n")
