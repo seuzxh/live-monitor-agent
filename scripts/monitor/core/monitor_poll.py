@@ -73,7 +73,7 @@ def llm_edit_and_push(new_teacher_msgs: list) -> bool:
                 env[k.strip()] = v.strip()
     r = subprocess.run(
         ["traecli", "exec", EDITOR_PROMPT.format(msg_file=msg_file),
-         "-m", "GLM-5.3",
+         "-m", "GLM-5.4",
          "--permission-mode", "bypass_permissions",
          "--session-id", f"push-{int(time.time())}",
          "--skip-git-repo-check"],
@@ -149,7 +149,7 @@ def main() -> int:
             pass
 
     def vision_describe(img_path: Path) -> str:
-        """多模态识别直播配图（Doubao-Seed-2.1-Pro；GLM-5.3 无视觉）。
+        """多模态识别直播配图（Doubao-Seed-2.2-Turbo；编辑模型 GLM-5.4）。
         参数顺序必须 prompt 在前、-i 在后（-i 贪婪吞参）；-o 落干净输出。"""
         import subprocess
         out = TMP / f"vision_{img_path.stem}.txt"
@@ -159,7 +159,7 @@ def main() -> int:
                  "这是直播里发的配图（多为K线/板块表格/盘面截图）。用中文提炼核心信息："
                  "说明图类型与关键数据点（如连板梯队、涨幅结构、指标状态），80字内。",
                  "-i", str(img_path),
-                 "-m", "Doubao-Seed-2.1-Pro-0915",
+                 "-m", "Doubao-Seed-2.2-Turbo",
                  "--permission-mode", "bypass_permissions",
                  "--skip-git-repo-check", "-o", str(out)],
                 capture_output=True, text=True, timeout=240,
@@ -227,10 +227,10 @@ def main() -> int:
                         fresh.append(m)
                 if fresh:
                     archive_messages(fresh)  # 全量归档（含学员消息，供回溯）
-                if last_total == 0:
-                    fresh = []  # 重启首轮纯基线：不推送（防重复），记录 total 起点
                 # 增量以内容哈希为准（MQTT 重排后 index 语义失效，曾致 11-10 午后
-                # 45 条老师消息被 index>=last_total 误杀；hash 已跨重启防补发重推）
+                # 45 条老师消息被 index>=last_total 误杀；hash 已跨重启防补发重推）。
+                # 不再做「重启首轮清空 fresh」：seen 启动时已从当日档案恢复，
+                # 重复消息天然被哈希拦截，清空只会吞掉重启间隙新到的消息（12-24 修）
                 new_msgs = fresh
                 # 登录态检测（失效信号）
                 login_form = page.locator('input[placeholder*="手机"]').count()

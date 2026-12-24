@@ -33,7 +33,7 @@ CRED_FILE = Path.home() / ".trae" / "lark" / "credentials.json"
 FEISHU = "https://open.feishu.cn/open-apis"
 
 POLL_SEC = 5
-VISION_MODEL = "Doubao-Seed-2.1-Pro-0915"
+VISION_MODEL = "Doubao-Seed-2.2-Turbo"
 VISION_PROMPT = ("这是用户在飞书里发给 bot 的图片（可能为K线/分时/板块表格/"
                  "盘面截图/聊天记录等）。用中文说明：图类型＋关键内容＋可见的"
                  "重要数值（价位/涨跌幅/名称等），150字内，不确定的明确说不确定。")
