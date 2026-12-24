@@ -30,7 +30,7 @@ EXTRACT_JS = """
   if (box) box.scrollTop = box.scrollHeight;
   const msgs = document.querySelectorAll('.pointList.msglay');
   const result = [];
-  const startIdx = Math.max(0, msgs.length - 40);
+  const startIdx = 0;
   msgs.forEach(function(m, i) {
     if (i >= startIdx) {
       let text = (m.innerText || m.textContent || '').trim();
@@ -105,7 +105,45 @@ def count_push_records() -> int:
     return n
 
 
-def main() -> int:
+def read_history(ctx):
+    """独立标签页读取当日完整历史，避免实时页只补发部分旧消息。"""
+    page = ctx.new_page()
+    try:
+        day = datetime.now().strftime('%Y%m%d')
+        page.goto(URL.replace('vips.html', f'vips_history.html?d={day}'),
+                  wait_until='domcontentloaded', timeout=45000)
+        page.wait_for_selector('.pointList.msglay', timeout=20000)
+        page.wait_for_timeout(6000)
+        return json.loads(page.evaluate(EXTRACT_JS))['recent']
+    finally:
+        page.close()
+
+
+def preserve_inflight():
+    inflight = RUNTIME / 'editor_inflight.json'
+    if inflight.exists():
+        recovery = RUNTIME / 'recovery' / datetime.now().strftime('%Y%m%d')
+        recovery.mkdir(parents=True, exist_ok=True)
+        inflight.replace(recovery / f'uncertain-{time.time_ns()}.json')
+
+
+def login_and_reopen(ctx, make_ctx):
+    import subprocess
+    ctx.close()
+    with (TMP / 'auto_login.log').open('a') as login_log:
+        child = subprocess.Popen(
+            ['xvfb-run', '-a', 'python3',
+             str(ROOT / 'scripts/monitor/login/auto_login.py')],
+            stdout=login_log, stderr=subprocess.STDOUT)
+        try:
+            child.wait(timeout=900)
+        except subprocess.TimeoutExpired:
+            # 保持在守护创建的进程组；退出后由守护回收登录及浏览器。
+            raise SystemExit('自动登录超时，交由守护回收并重启')
+    return make_ctx()
+
+
+def run_monitor() -> int:
     interval = int(sys.argv[1]) if len(sys.argv) > 1 else 60
     TMP.mkdir(exist_ok=True)
     RUNTIME.mkdir(exist_ok=True)
@@ -116,6 +154,7 @@ def main() -> int:
     err_streak = 0
     login_fail_streak = 0
     last_login_alert = 0.0
+    history_pending = True
     import hashlib
     seen = set()  # 已处理消息内容哈希（防 MQTT 补发重复推送；启动时从当日档案恢复）
 
@@ -137,16 +176,14 @@ def main() -> int:
 
     def archive_messages(msgs: list) -> None:
         """当日消息全量归档（含非老师消息），崩溃/重启后可回溯。"""
-        try:
-            mp = today_path("messages")
-            mp.parent.mkdir(parents=True, exist_ok=True)
-            with mp.open("a", encoding="utf-8") as f:
-                for m in msgs:
-                    f.write(json.dumps({"index": m.get("index"),
-                                        "hash": msg_hash(m["text"]),
-                                        "text": m["text"]}, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        mp = today_path('messages')
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        with mp.open('a', encoding='utf-8') as f:
+            for m in msgs:
+                f.write(json.dumps({'index': m.get('index'),
+                                    'hash': msg_hash(m['text']),
+                                    'text': m['text'], 'imgs': m.get('imgs', [])},
+                                   ensure_ascii=False) + '\n')
 
     def vision_describe(img_path: Path) -> str:
         """多模态识别直播配图（Doubao-Seed-2.2-Turbo；编辑模型 GLM-5.4）。
@@ -217,16 +254,31 @@ def main() -> int:
                 raw = page.evaluate(EXTRACT_JS)
                 data = json.loads(raw)
                 total = data["total"]
+                if history_pending:
+                    # 失败时不清除标记，后续轮询继续尝试完整补采。
+                    try:
+                        history = read_history(ctx)
+                        data['recent'] = history + data['recent']
+                        history_pending = False
+                    except Exception as exc:
+                        out.write(json.dumps({'ts': datetime.now().isoformat(),
+                                              'history_error': str(exc)[:120]}) + '\n')
+                        out.flush()
                 err_streak = 0
                 # 增量 + 哈希去重（MQTT 补发的旧消息不重复推送）
                 fresh = []
+                fresh_hashes = set()
                 for m in data["recent"]:
                     h = msg_hash(m["text"])
-                    if h not in seen:
-                        seen.add(h)
+                    if h not in seen and h not in fresh_hashes:
+                        fresh_hashes.add(h)
                         fresh.append(m)
                 if fresh:
+                    preserve_inflight()
+                    (RUNTIME / 'editor_inflight.json').write_text(json.dumps(
+                        {'ts': datetime.now().isoformat(), 'messages': fresh}, ensure_ascii=False))
                     archive_messages(fresh)  # 全量归档（含学员消息，供回溯）
+                    seen.update(fresh_hashes)
                 # 增量以内容哈希为准（MQTT 重排后 index 语义失效，曾致 11-10 午后
                 # 45 条老师消息被 index>=last_total 误杀；hash 已跨重启防补发重推）。
                 # 不再做「重启首轮清空 fresh」：seen 启动时已从当日档案恢复，
@@ -268,14 +320,9 @@ def main() -> int:
                         _alert("⚠️ 直播登录态失效，已启动自动登录；"
                                "若 10 分钟内未收到成功回执，请人工处理。")
                         try:
-                            import subprocess
-                            subprocess.Popen(
-                                ["xvfb-run", "-a", "python3",
-                                 str(ROOT / "scripts/monitor/login/auto_login.py")],
-                                stdout=(TMP / "auto_login.log").open("a"),
-                                stderr=subprocess.STDOUT,
-                                start_new_session=True)
                             last_login_alert = now_ts
+                            ctx, page = login_and_reopen(ctx, make_ctx)
+                            history_pending = True
                         except Exception as e:
                             out.write(json.dumps({"ts": datetime.now().strftime(
                                 "%H:%M:%S"), "auto_login_start_fail": str(e)},
@@ -313,6 +360,9 @@ def main() -> int:
                     # 成败以 pushes 档案增量核验（archive_push 仅在真实发送成功后
                     # 落盘）——agent 编造 {"pushed": N} 而未执行工具时增量必为 0，
                     # 判定失败走重试/留待补推（evolve 8 提案根源故障的代码级防线）
+                    inflight = RUNTIME / 'editor_inflight.json'
+                    inflight.write_text(json.dumps({'ts': rec['ts'], 'messages': teacher_new},
+                                                   ensure_ascii=False))
                     before_n = count_push_records()
                     claimed = -1
                     mode = "llm"
@@ -335,6 +385,12 @@ def main() -> int:
                         # 留待盘后人工补推（backfill 流程）
                         out.write(json.dumps({"ts": rec["ts"], "deferred": len(teacher_new),
                                                "action": "编辑任务两次失败，留待补推"}) + "\n")
+                    if mode == 'llm-failed':
+                        recovery = RUNTIME / 'recovery' / datetime.now().strftime('%Y%m%d')
+                        recovery.mkdir(parents=True, exist_ok=True)
+                        inflight.replace(recovery / f'failed-{time.time_ns()}.json')
+                    else:
+                        inflight.unlink(missing_ok=True)
                     with (pushes_dir / f"{datetime.now().strftime('%Y%m%d')}.jsonl").open("a", encoding="utf-8") as pf:
                         for tm in teacher_new:
                             pf.write(json.dumps({"ts": rec["ts"], "mode": mode,
@@ -358,15 +414,16 @@ def main() -> int:
                     stall += 1
                     if stall >= 12:
                         page.reload(wait_until="domcontentloaded")
+                        history_pending = True
                         page.wait_for_timeout(5000)
                         stall = 0
                 else:
                     stall = 0
                 last_total = total
-                # 跨天退出（缺口修复 2026-11-11：收盘后 15:30 主动退出，
+                # 跨天退出（缺口修复 2026-11-11：收盘后 15:20 主动退出，
                 # 不再僵尸跨日——次日 08:45 由 cron 重新拉起）
                 hm = datetime.now().strftime("%H%M")
-                if "1530" <= hm <= "2359":
+                if "1520" <= hm <= "2359":
                     out.write(json.dumps({"ts": rec["ts"], "action": "收盘后自动退出"}) + "\n")
                     out.flush()
                     try:
@@ -390,6 +447,7 @@ def main() -> int:
                         pass
                     try:
                         ctx, page = make_ctx()
+                        history_pending = True
                         err_streak = 0
                     except Exception as e2:
                         out.write(json.dumps({"ts": datetime.now().strftime("%H:%M:%S"),
@@ -403,6 +461,24 @@ def main() -> int:
                     except Exception:
                         pass
             time.sleep(interval)
+
+
+def main() -> int:
+    import fcntl
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    with (RUNTIME / 'monitor.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        pid_file = RUNTIME / 'monitor.pid'
+        pid_file.write_text(str(os.getpid()))
+        # 保存上次未返回的编辑批次，避免覆盖且不盲目重复发送。
+        preserve_inflight()
+        try:
+            return run_monitor()
+        finally:
+            pid_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

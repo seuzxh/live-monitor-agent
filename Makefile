@@ -26,8 +26,9 @@ preflight: ## 手动跑交易日预检
 	@bash $(MON)/preflight.sh
 
 monitor-start: ## 启动盯盘（轮询+LLM分类推送；生产由 cron 触发）
-	@setsid nohup xvfb-run -a -s "-screen 0 1440x900x24" python3 $(CORE)/monitor_poll.py 60 >/dev/null 2>&1 &
-	@sleep 3; cat $(MONITOR_RUNTIME_DIR)/monitor.pid 2>/dev/null >/dev/null && true; echo "monitor_poll 已后台启动（日志: tmp/poll_out.jsonl）"
+	@mkdir -p $(MONITOR_RUNTIME_DIR)/logs
+	@setsid nohup python3 $(CORE)/supervisor.py >>$(MONITOR_RUNTIME_DIR)/logs/supervisor.log 2>&1 </dev/null &
+	@sleep 1; test -s $(MONITOR_RUNTIME_DIR)/supervisor.pid && echo "守护已启动（日志: runtime/logs/supervisor.log）"
 
 monitor-stop: ## 手动停止盯盘
 	@bash $(MON)/force_cleanup.sh

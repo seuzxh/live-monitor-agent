@@ -54,29 +54,6 @@ def find_login_frame(page):
     return None
 
 
-def _kill_running_monitor_if_any() -> None:
-    """停掉占用 browser-profile 的 monitor_poll，释放 profile 供登录使用。
-
-    只杀 monitor_poll.py 及其 xvfb-run 壳；监控进程退出后由其 cron /
-    keepalive 拉起，或登录成功后自动恢复轮询。杀不掉仅记日志不中断。
-    """
-    import subprocess
-    try:
-        out = subprocess.run(
-            ["pgrep", "-f", "monitor/core/monitor_poll.py"],
-            capture_output=True, text=True).stdout.split()
-        if not out:
-            return
-        subprocess.run(["pkill", "-f", "monitor/core/monitor_poll.py"], check=False)
-        subprocess.run(["pkill", "-f",
-                       "xvfb-run -a -s -screen 0 1440x900x24 python3"
-                       " scripts/monitor/core/monitor_poll.py"], check=False)
-        time.sleep(3)
-        log(f"已停止占用 profile 的监控进程（PID {','.join(out)}）")
-    except Exception as e:
-        log(f"停监控失败（继续尝试登录）: {e}")
-
-
 def request_sms(page, frame, phone: str) -> bool:
     """填号勾协议并点发码；返回是否捕获 sendSms 200。"""
     sent = {"ok": False}
@@ -108,11 +85,7 @@ def request_sms(page, frame, phone: str) -> bool:
 def run_login() -> bool:
     """一次完整登录（新 profile 由调用方保证），True=成功。"""
     phone = read_phone()
-    # profile 被运行中的 monitor_poll 独占时，自动登录会启动即崩
-    # （Opening in existing browser session，2026-12-10 三次复现），
-    # 发不出验证码。先停监控释放 profile，登录成功后由 monitor_poll
-    # 的 3 轮错误重连机制自行拉起新会话恢复监控。
-    _kill_running_monitor_if_any()
+    # 调用方须先关闭浏览器；守护保持运行，登录完成后继续轮询。
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             str(PROFILE), headless=False,

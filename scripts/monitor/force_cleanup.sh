@@ -1,31 +1,36 @@
 #!/usr/bin/env bash
-# 15:20 兜底回收（spec 附录 A）：确保盯盘相关进程全部退出，防止次日 cron 拉起时重复
-# 保守策略：只杀明确属于本项目 monitor 的进程
-set -u
-
+# 先停止守护，再停止该项目记录的轮询 PID，禁止模式匹配终止。
+set -eu
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RUNTIME_DIR="${MONITOR_RUNTIME_DIR:-$PROJECT_ROOT/runtime}"
-LOG="$RUNTIME_DIR/logs/cleanup.log"
-mkdir -p "$RUNTIME_DIR/logs"
-
-log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
-
-# 1) 按 PID 文件杀（最精确）
-if [ -f "$RUNTIME_DIR/monitor.pid" ]; then
-  PID=$(cat "$RUNTIME_DIR/monitor.pid" 2>/dev/null || true)
-  if [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
-    kill "$PID" 2>/dev/null || true
-    sleep 2
-    kill -9 "$PID" 2>/dev/null || true
-    log "killed monitor pid=$PID"
-  fi
-  rm -f "$RUNTIME_DIR/monitor.pid"
-fi
-
-# 2) 按命令行模式杀残留的 traecli exec 盯盘会话（匹配本项目工作目录，避免误伤）
-pkill -f "traecli exec.*live-monitor" 2>/dev/null && log "pkilled traecli exec live-monitor" || true
-
-# 3) 杀无头 Chromium（profile 指向本项目目录的）
-pkill -f "chromium.*$RUNTIME_DIR/browser-profile" 2>/dev/null && log "pkilled chromium" || true
-
-log "cleanup done"
+export MONITOR_RUNTIME_DIR="${MONITOR_RUNTIME_DIR:-$PROJECT_ROOT/runtime}"
+python3 - "$PROJECT_ROOT" <<'PY'
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+root = Path(sys.argv[1])
+runtime = Path(os.environ['MONITOR_RUNTIME_DIR'])
+for name, script in [('supervisor', 'supervisor.py'), ('monitor', 'monitor_poll.py')]:
+    path = runtime / f'{name}.pid'
+    if not path.exists():
+        continue
+    pid = int(path.read_text())
+    proc = Path('/proc') / str(pid)
+    try:
+        args = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode()
+        cwd = (proc / 'cwd').resolve()
+        if proc.stat().st_uid != os.getuid() or cwd != root or f'core/{script}' not in args:
+            raise RuntimeError(f'PID {pid} 与项目不匹配，拒绝停止')
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(100):
+            if not proc.exists():
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError(f'PID {pid} 未退出，请核查')
+    except FileNotFoundError:
+        pass
+    path.unlink(missing_ok=True)
+    print(f'{name} 已停止')
+PY
